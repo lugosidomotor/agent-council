@@ -10,9 +10,11 @@ SKILL_SRC="$SCRIPT_DIR/skill/agent-council"
 BIN_SRC="$SKILL_SRC/scripts/council.py"
 RULE_SRC="$SCRIPT_DIR/rules/agent-council-rule.md"
 CONFIG_EXAMPLE_SRC="$SCRIPT_DIR/config.example.json"
+BACKUP_DIR="$HOME/.config/agent-council/backups"
 
 DRY_RUN=0
 INSTALL_RULES=1
+HAD_ERRORS=0
 
 usage() {
   cat <<EOF
@@ -36,6 +38,7 @@ done
 
 log()  { printf "  %s\n" "$*"; }
 ok()   { printf "  [OK]   %s\n" "$*"; }
+warn() { printf "  [WARN] %s\n" "$*" >&2; }
 skip() { printf "  [SKIP] %s\n" "$*"; }
 dry()  { printf "  [DRY]  %s\n" "$*"; }
 
@@ -45,18 +48,36 @@ link_item() {
   local parent
   parent="$(dirname "$dst")"
 
+  if [[ -L "$dst" ]]; then
+    local current_target
+    current_target="$(readlink "$dst")"
+    if [[ "$current_target" == "$src" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        dry "already linked $dst -> $src"
+      else
+        ok "$dst -> $src (unchanged)"
+      fi
+      return 0
+    fi
+  fi
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    dry "symlink $dst -> $src"
+    if [[ -L "$dst" || -e "$dst" ]]; then
+      dry "backup existing $dst into $BACKUP_DIR and symlink -> $src"
+    else
+      dry "symlink $dst -> $src"
+    fi
     return 0
   fi
 
   mkdir -p "$parent"
-  if [[ -L "$dst" ]]; then
-    rm -f "$dst"
-  elif [[ -e "$dst" ]]; then
-    local backup="${dst}.bak.$(date +%Y%m%d%H%M%S)"
+  if [[ -L "$dst" || -e "$dst" ]]; then
+    mkdir -p "$BACKUP_DIR"
+    local safe_name
+    safe_name="$(basename "$parent")_$(basename "$dst").$(date +%Y%m%d%H%M%S)"
+    local backup="$BACKUP_DIR/$safe_name"
     mv "$dst" "$backup"
-    log "Backed up existing path to $backup"
+    log "Moved existing path to $backup (outside skills scan dir)"
   fi
   ln -s "$src" "$dst"
   ok "$dst -> $src"
@@ -72,29 +93,82 @@ upsert_rule_block() {
   fi
 
   mkdir -p "$(dirname "$target")"
-  python3 - "$target" "$rule_file" <<'PY'
+  if python3 - "$target" "$rule_file" <<'PY'
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 target = Path(sys.argv[1])
 rule_body = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
-start = "<!-- agent-council:start -->"
-end = "<!-- agent-council:end -->"
-block = f"{start}\n{rule_body}\n{end}\n"
+START = "<!-- agent-council:start -->"
+END = "<!-- agent-council:end -->"
+block = f"{START}\n{rule_body}\n{END}\n"
 
-existing = target.read_text(encoding="utf-8") if target.is_file() else ""
-pattern = re.compile(re.escape(start) + r".*?" + re.escape(end) + r"\n?", re.S)
+# Never write through a dangling symlink; resolve valid symlink target cleanly
+if target.is_symlink() and not target.exists():
+    sys.stderr.write(f"Error: {target} is a dangling symlink. Refusing to create target.\n")
+    sys.exit(1)
 
-if pattern.search(existing):
-    updated = pattern.sub(block, existing, count=1)
+resolved = target.resolve() if target.exists() else target
+existing = resolved.read_bytes().decode("utf-8") if resolved.is_file() else ""
+
+# Match ONLY standalone fence lines so inline prose mentioning markers is rejected/safe
+start_matches = list(re.finditer(r"(?m)^<!-- agent-council:start -->\r?$", existing))
+end_matches = list(re.finditer(r"(?m)^<!-- agent-council:end -->\r?$", existing))
+
+if len(start_matches) != len(end_matches) or len(start_matches) > 1:
+    sys.stderr.write(
+        f"Error: malformed agent-council marker fence in {target} "
+        f"(start={len(start_matches)}, end={len(end_matches)}). Refusing to modify file.\n"
+    )
+    sys.exit(1)
+
+if len(start_matches) == 1:
+    sm, em = start_matches[0], end_matches[0]
+    if em.start() < sm.end():
+        sys.stderr.write(
+            f"Error: agent-council end marker precedes start marker in {target}. Refusing to modify file.\n"
+        )
+        sys.exit(1)
+    end_after = em.end()
+    if existing[end_after:end_after + 2] == "\r\n":
+        end_after += 2
+    elif existing[end_after:end_after + 1] == "\n":
+        end_after += 1
+    updated = existing[:sm.start()] + block + existing[end_after:]
 else:
-    sep = "\n\n" if existing.strip() else ""
-    updated = existing.rstrip() + sep + block
+    if not existing:
+        updated = block
+    elif existing.endswith("\n\n") or existing.endswith("\r\n\r\n"):
+        updated = existing + block
+    elif existing.endswith("\n"):
+        updated = existing + "\n" + block
+    else:
+        updated = existing + "\n\n" + block
 
-target.write_text(updated, encoding="utf-8")
+# Atomic write in resolved parent directory (preserving original permissions if any)
+mode = resolved.stat().st_mode if resolved.is_file() else 0o644
+fd, tmp_path = tempfile.mkstemp(dir=str(resolved.parent), prefix=".agent-council-rule-")
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(updated.encode("utf-8"))
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, resolved)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PY
-  ok "rule synced in $target"
+  then
+    ok "rule synced in $target"
+  else
+    warn "skipped $target due to error above"
+    HAD_ERRORS=1
+  fi
 }
 
 echo ""
@@ -135,7 +209,6 @@ if [[ "$INSTALL_RULES" -eq 1 ]]; then
     "$HOME/.codex/AGENTS.md"
     "$HOME/.gemini/config/GEMINI.md"
   )
-  # Also update ~/.gemini/GEMINI.md if the user already maintains one
   if [[ -f "$HOME/.gemini/GEMINI.md" ]]; then
     RULE_TARGETS+=("$HOME/.gemini/GEMINI.md")
   fi
@@ -171,3 +244,5 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
 else
   echo "Dry run complete — no changes were written."
 fi
+
+exit "$HAD_ERRORS"

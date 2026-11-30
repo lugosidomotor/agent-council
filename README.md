@@ -33,11 +33,14 @@ flowchart LR
 
 - **Subscription-native**: Invokes your installed `agy`, `codex`, and `claude` CLIs directly — no separate API keys or proxy services.
 - **Zero dependencies**: Pure Python 3 standard library (`council.py`) + POSIX Bash installers.
-- **Strictly read-only reviewers**:
-  - `agy` runs with `--mode plan --sandbox --disable-slash-commands --print <prompt>`
+- **Read-only / minimal-side-effect reviewer invocations**:
+  - `agy` runs with `--mode plan --sandbox --disable-slash-commands --input-format stream-json --output-format stream-json` (prompt sent over stdin — no `ARG_MAX` limit or `ps` leakage)
   - `codex` runs with `exec --ephemeral --skip-git-repo-check --sandbox read-only -o <tmp> -`
-  - `claude` runs with `--print --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob --allowedTools Read,Grep,Glob`
-- **Hard recursion guard**: Exports `AGENT_COUNCIL_DEPTH=1` and refuses nested invocations so agents can never trigger an infinite review loop.
+  - `claude` runs with `--print --permission-mode plan --no-session-persistence --strict-mcp-config --disable-slash-commands --settings '{"disableAllHooks":true}' --tools Read,Grep,Glob --allowedTools Read,Grep,Glob`
+  - *Note on sandbox limits*: `codex` MCP servers configured in `~/.codex/config.toml` and `agy` workspace permissions are governed by each vendor's CLI sandbox policies; `council.py` enforces plan/read-only flags, disables hooks/MCP where supported, and instructs reviewers never to mutate files.
+- **Fail-closed recursion guard**: Only unset or `0` is allowed at top level; child peers always receive `AGENT_COUNCIL_DEPTH=1` and reject nested invocations.
+- **Clean process-group timeouts**: Each peer runs in its own session (`start_new_session=True`), so timeouts terminate the entire process group (no orphaned helper processes).
+- **Balanced default effort**: Defaults to `--effort high` (override anytime via `--effort low|medium|high|xhigh` or `~/.config/agent-council/config.json`) so reviews stay thorough without stalling in `xhigh` timeouts.
 - **No session clutter**: Uses `--ephemeral` (Codex) and `--no-session-persistence` (Claude) so peer reviews stay out of your personal chat history.
 - **Resilient partial execution**: If one peer times out or hits a rate limit, the other peer's review is still returned cleanly.
 - **Safe idempotent installer**: Installs symlinks and wraps global rule additions in `<!-- agent-council:start --> ... <!-- agent-council:end -->` markers so existing files (like `@RTK.md`) are never overwritten.

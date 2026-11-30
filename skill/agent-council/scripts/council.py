@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """agent-council — Multi-agent second-opinion orchestrator for agy, codex, and claude.
 
-Runs the other two peer CLIs in parallel, strictly read-only, using your local
-CLI subscriptions (no API keys required), and outputs structured Markdown or JSON
-for the calling agent to synthesize.
+Runs the other two peer CLIs in parallel in read-only / plan mode using your
+local CLI subscriptions (no API keys required), and outputs structured Markdown
+or JSON for the calling agent to synthesize.
 """
 
 from __future__ import annotations
@@ -12,19 +12,26 @@ import argparse
 import concurrent.futures
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ALL_AGENTS = ("agy", "codex", "claude")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh")
+ALLOWED_TOP_KEYS = frozenset({"timeout_sec", "effort", "agents"})
+ALLOWED_AGENT_KEYS = frozenset({"binary", "model", "effort", "extra_args"})
 DEFAULT_TIMEOUT = 180
-MAX_DIFF_BYTES = 24_000
+DEFAULT_EFFORT = "high"
+MAX_GIT_CONTEXT_BYTES = 24_000
 CONFIG_PATH = Path.home() / ".config" / "agent-council" / "config.json"
 
 REVIEWER_SYSTEM_PREAMBLE = """\
@@ -40,6 +47,13 @@ Rules you MUST follow:
    - What looks solid (1–2 bullets max)
 """
 
+_ACTIVE_PGIDS_LOCK = threading.Lock()
+_ACTIVE_PGIDS: set[int] = set()
+
+
+class ConfigError(ValueError):
+    """Raised when ~/.config/agent-council/config.json is malformed."""
+
 
 @dataclass
 class AgentResult:
@@ -52,14 +66,77 @@ class AgentResult:
     command: list[str] | None = None
 
 
-def load_config() -> dict[str, Any]:
-    """Load optional user config from ~/.config/agent-council/config.json."""
-    if not CONFIG_PATH.is_file():
+def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
+    """Load and strictly validate optional user config."""
+    if not path.is_file():
         return {}
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Failed to read {path}: {exc}") from exc
+
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Invalid JSON in {path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Config root in {path} must be a JSON object.")
+
+    unknown_top = set(raw.keys()) - ALLOWED_TOP_KEYS
+    if unknown_top:
+        raise ConfigError(
+            f"Unknown config key(s) in {path}: {', '.join(sorted(unknown_top))}. "
+            f"Allowed: {', '.join(sorted(ALLOWED_TOP_KEYS))}"
+        )
+
+    if "timeout_sec" in raw:
+        t = raw["timeout_sec"]
+        if isinstance(t, bool) or not isinstance(t, int) or t <= 0:
+            raise ConfigError(f"'timeout_sec' in {path} must be a positive integer.")
+
+    if "effort" in raw:
+        eff = raw["effort"]
+        if eff is not None and eff not in VALID_EFFORTS:
+            raise ConfigError(f"'effort' in {path} must be one of {', '.join(VALID_EFFORTS)}.")
+
+    if "agents" in raw:
+        agents = raw["agents"]
+        if not isinstance(agents, dict):
+            raise ConfigError(f"'agents' in {path} must be a JSON object, got {type(agents).__name__}.")
+        for name, cfg in agents.items():
+            if name not in ALL_AGENTS:
+                raise ConfigError(f"Unknown agent '{name}' in {path}. Valid: {', '.join(ALL_AGENTS)}")
+            if not isinstance(cfg, dict):
+                raise ConfigError(f"'agents.{name}' in {path} must be a JSON object, got {type(cfg).__name__}.")
+            unknown_keys = set(cfg.keys()) - ALLOWED_AGENT_KEYS
+            if unknown_keys:
+                raise ConfigError(f"Unknown key(s) in 'agents.{name}': {', '.join(sorted(unknown_keys))}")
+            if "binary" in cfg and (not isinstance(cfg["binary"], str) or not cfg["binary"].strip()):
+                raise ConfigError(f"'agents.{name}.binary' in {path} must be a non-empty string.")
+            if "model" in cfg and cfg["model"] is not None and not isinstance(cfg["model"], str):
+                raise ConfigError(f"'agents.{name}.model' in {path} must be a string.")
+            if "effort" in cfg and cfg["effort"] is not None and cfg["effort"] not in VALID_EFFORTS:
+                raise ConfigError(
+                    f"'agents.{name}.effort' in {path} must be one of {', '.join(VALID_EFFORTS)}."
+                )
+            if "extra_args" in cfg:
+                ea = cfg["extra_args"]
+                if not isinstance(ea, list) or not all(isinstance(x, str) for x in ea):
+                    raise ConfigError(f"'agents.{name}.extra_args' in {path} must be a list of strings.")
+
+    return raw
+
+
+def check_recursion_guard() -> None:
+    """Fail-closed recursion guard: ONLY unset or literal '0' is permitted."""
+    raw = os.environ.get("AGENT_COUNCIL_DEPTH")
+    if raw is None or raw == "0":
+        return
+    raise PermissionError(
+        f"Recursion guard triggered (AGENT_COUNCIL_DEPTH={raw!r}). "
+        "Reviewers must not convene nested councils."
+    )
 
 
 def detect_self_agent() -> str | None:
@@ -74,55 +151,215 @@ def detect_self_agent() -> str | None:
     return None
 
 
+def resolve_binary(agent: str, config: dict[str, Any]) -> str | None:
+    """Resolve an agent executable from config (with ~ expansion) or PATH."""
+    custom = config.get("agents", {}).get(agent, {}).get("binary")
+    if custom:
+        expanded = str(Path(custom).expanduser())
+        if os.path.sep in expanded:
+            return expanded if (os.path.isfile(expanded) and os.access(expanded, os.X_OK)) else None
+        return shutil.which(expanded)
+    return shutil.which(agent)
+
+
 def resolve_reviewers(self_agent: str | None, explicit: str | None) -> list[str]:
     if explicit:
         requested = [a.strip().lower() for a in explicit.split(",") if a.strip()]
         invalid = [a for a in requested if a not in ALL_AGENTS]
         if invalid:
             raise ValueError(f"Unknown reviewer(s): {', '.join(invalid)}. Valid: {', '.join(ALL_AGENTS)}")
-        return [a for a in requested if a != self_agent]
+        seen: set[str] = set()
+        result: list[str] = []
+        for a in requested:
+            if a != self_agent and a not in seen:
+                seen.add(a)
+                result.append(a)
+        return result
 
     if self_agent and self_agent in ALL_AGENTS:
         return [a for a in ALL_AGENTS if a != self_agent]
     return list(ALL_AGENTS)
 
 
-def collect_git_context(cwd: Path, max_bytes: int = MAX_DIFF_BYTES) -> str:
-    """Collect concise git status + diff context if cwd is inside a git repo."""
+def _pgid_alive(pgid: int) -> bool:
     try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            return ""
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_process_group(pgid: int, proc: subprocess.Popen[Any] | None = None, grace_sec: float = 1.5) -> None:
+    """Terminate an entire process group cleanly, including helpers that ignore SIGTERM."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+        return
     except Exception:
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+        if not _pgid_alive(pgid):
+            return
+        time.sleep(0.05)
+
+    if _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    if proc is not None:
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _terminate_all_active_pgids() -> None:
+    with _ACTIVE_PGIDS_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for pgid in pgids:
+        terminate_process_group(pgid, None, grace_sec=0.5)
+
+
+def run_bounded_git(cmd: list[str], cwd: Path, max_bytes: int, timeout: float = 10.0) -> tuple[int, str, bool]:
+    """Run a read-only git command with non-blocking deadline enforcement and byte cap."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return 127, "", False
+
+    pgid = proc.pid
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    timed_out = False
+    deadline = time.monotonic() + timeout
+
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                terminate_process_group(pgid, proc)
+                break
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                timed_out = True
+                terminate_process_group(pgid, proc)
+                break
+            to_read = min(4096, max_bytes - total + 1)
+            data = os.read(fd, to_read)
+            if not data:
+                break
+            if total + len(data) > max_bytes:
+                chunks.append(data[: max_bytes - total])
+                total = max_bytes
+                truncated = True
+                terminate_process_group(pgid, proc)
+                break
+            chunks.append(data)
+            total += len(data)
+        if not truncated and not timed_out:
+            rem = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                terminate_process_group(pgid, proc)
+    except Exception:
+        terminate_process_group(pgid, proc)
+        return 1, "", False
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+
+    if timed_out:
+        return 124, "", False
+    text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return (0 if truncated else (proc.returncode or 0)), text, truncated
+
+
+def collect_git_context(cwd: Path, max_bytes: int = MAX_GIT_CONTEXT_BYTES) -> str:
+    """Collect read-only git status + diff context under a shared streaming byte budget."""
+    git_base = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    rc, out, _ = run_bounded_git(
+        [*git_base, "rev-parse", "--is-inside-work-tree"],
+        cwd=cwd,
+        max_bytes=64,
+        timeout=5.0,
+    )
+    if rc != 0 or out != "true":
         return ""
 
+    head_rc, _, _ = run_bounded_git(
+        [*git_base, "rev-parse", "--verify", "HEAD"],
+        cwd=cwd,
+        max_bytes=128,
+        timeout=5.0,
+    )
+    diff_target = ["HEAD"] if head_rc == 0 else []
+
+    remaining = max_bytes
     parts: list[str] = []
-    for label, cmd in (
-        ("Git status", ["git", "status", "--short"]),
-        ("Git diff stat", ["git", "diff", "HEAD", "--stat"]),
-        ("Git diff", ["git", "diff", "HEAD"]),
-    ):
-        try:
-            proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=10)
-            out = proc.stdout.strip()
-            if proc.returncode != 0 and "HEAD" in cmd:
-                # Repo may have no commits yet; fall back to plain `git diff`
-                fallback = [c for c in cmd if c != "HEAD"]
-                proc = subprocess.run(fallback, cwd=cwd, capture_output=True, text=True, timeout=10)
-                out = proc.stdout.strip()
-            if out:
-                if label == "Git diff" and len(out.encode("utf-8")) > max_bytes:
-                    encoded = out.encode("utf-8")[:max_bytes]
-                    out = encoded.decode("utf-8", errors="ignore") + "\n\n[... diff truncated; inspect files directly in workspace ...]"
-                parts.append(f"### {label}\n```\n{out}\n```")
-        except Exception:
-            continue
+    specs = (
+        ("Git status", [*git_base, "status", "--short"], min(4096, remaining)),
+        (
+            "Git diff stat",
+            [*git_base, "diff", "--no-ext-diff", "--no-textconv", *diff_target, "--stat"],
+            min(4096, remaining),
+        ),
+        (
+            "Git diff",
+            [*git_base, "diff", "--no-ext-diff", "--no-textconv", *diff_target],
+            remaining,
+        ),
+    )
+
+    for label, cmd, cap in specs:
+        if remaining <= 0:
+            break
+        budget = min(cap, remaining)
+        rc, text, truncated = run_bounded_git(cmd, cwd=cwd, max_bytes=budget, timeout=10.0)
+        if rc == 0 and text:
+            remaining -= len(text.encode("utf-8"))
+            if truncated:
+                text += "\n\n[... output truncated to stay within context budget; inspect files directly in workspace ...]"
+            parts.append(f"### {label}\n```\n{text}\n```")
+
     return "\n\n".join(parts)
 
 
@@ -153,14 +390,51 @@ def build_prompt(
     return "\n\n".join(sections) + "\n"
 
 
-def sanitize_env(extra_depth: int) -> dict[str, str]:
-    """Prepare isolated subprocess env with recursion guard and stripped nesting vars."""
+def sanitize_env() -> dict[str, str]:
+    """Prepare isolated subprocess env with fail-closed recursion depth=1."""
     env = os.environ.copy()
-    env["AGENT_COUNCIL_DEPTH"] = str(extra_depth)
-    # Allow invoking Claude Code cleanly from inside another Claude session or wrapper
+    env["AGENT_COUNCIL_DEPTH"] = "1"
     for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(key, None)
     return env
+
+
+def parse_agy_stream_output(raw_stdout: str) -> str:
+    """Extract final response text from agy --output-format stream-json NDJSON output."""
+    if not raw_stdout.strip():
+        return ""
+    deltas: list[str] = []
+    final_response: str | None = None
+    parsed_any = False
+
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        parsed_any = True
+        ev = obj.get("event")
+        if ev == "result" and isinstance(obj.get("result"), dict):
+            resp = obj["result"].get("response")
+            if isinstance(resp, str) and resp.strip():
+                final_response = resp.strip()
+        elif ev == "step_update" and isinstance(obj.get("step_update"), dict):
+            su = obj["step_update"]
+            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+                deltas.append(su["text_delta"])
+
+    if final_response is not None:
+        return final_response
+    if deltas:
+        return "".join(deltas).strip()
+    if not parsed_any:
+        return raw_stdout.strip()
+    return ""
 
 
 def build_agent_invocation(
@@ -168,14 +442,18 @@ def build_agent_invocation(
     prompt: str,
     cwd: Path,
     timeout: int,
+    effort: str | None,
     config: dict[str, Any],
     tmp_dir: Path,
-) -> tuple[list[str], str | None, Path | None]:
+) -> tuple[list[str], str, Path | None]:
     """Return (command, stdin_text, output_file_path) for the requested CLI."""
     agent_cfg = config.get("agents", {}).get(agent, {})
-    binary = agent_cfg.get("binary") or shutil.which(agent)
+    binary = resolve_binary(agent, config)
     if not binary:
-        raise FileNotFoundError(f"CLI binary '{agent}' not found in PATH")
+        raise FileNotFoundError(f"CLI binary '{agent}' not found or not executable")
+
+    effective_effort = effort or agent_cfg.get("effort") or config.get("effort") or DEFAULT_EFFORT
+    inner_timeout = max(5, timeout - 5) if timeout > 10 else timeout
 
     if agent == "agy":
         cmd = [
@@ -184,17 +462,21 @@ def build_agent_invocation(
             "plan",
             "--sandbox",
             "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "text",
+            "stream-json",
             "--print-timeout",
-            f"{timeout}s",
+            f"{inner_timeout}s",
         ]
         if agent_cfg.get("model"):
             cmd.extend(["--model", str(agent_cfg["model"])])
-        if agent_cfg.get("effort"):
-            cmd.extend(["--effort", str(agent_cfg["effort"])])
-        cmd.extend(["--print", prompt])
-        return cmd, None, None
+        if effective_effort:
+            cmd.extend(["--effort", str(effective_effort)])
+        for extra in agent_cfg.get("extra_args", []):
+            cmd.append(str(extra))
+        ndjson_prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        return cmd, ndjson_prompt, None
 
     if agent == "codex":
         out_file = tmp_dir / "codex_last_message.md"
@@ -212,8 +494,8 @@ def build_agent_invocation(
         ]
         if agent_cfg.get("model"):
             cmd.extend(["-m", str(agent_cfg["model"])])
-        if agent_cfg.get("effort"):
-            cmd.extend(["-c", f'model_reasoning_effort="{agent_cfg["effort"]}"'])
+        if effective_effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
         for extra in agent_cfg.get("extra_args", []):
             cmd.append(str(extra))
         cmd.append("-")
@@ -223,8 +505,13 @@ def build_agent_invocation(
         cmd = [
             binary,
             "--print",
+            "--permission-mode",
+            "plan",
             "--no-session-persistence",
             "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--settings",
+            '{"disableAllHooks":true}',
             "--output-format",
             "text",
             "--tools",
@@ -234,8 +521,8 @@ def build_agent_invocation(
         ]
         if agent_cfg.get("model"):
             cmd.extend(["--model", str(agent_cfg["model"])])
-        if agent_cfg.get("effort"):
-            cmd.extend(["--effort", str(agent_cfg["effort"])])
+        if effective_effort:
+            cmd.extend(["--effort", str(effective_effort)])
         for extra in agent_cfg.get("extra_args", []):
             cmd.append(str(extra))
         return cmd, prompt, None
@@ -248,100 +535,126 @@ def run_single_agent(
     prompt: str,
     cwd: Path,
     timeout: int,
+    effort: str | None,
     config: dict[str, Any],
-    next_depth: int,
     dry_run: bool = False,
 ) -> AgentResult:
     start = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix=f"agent-council-{agent}-") as td:
-        tmp_dir = Path(td)
-        try:
-            cmd, stdin_text, out_file = build_agent_invocation(
-                agent=agent,
-                prompt=prompt,
-                cwd=cwd,
-                timeout=timeout,
-                config=config,
-                tmp_dir=tmp_dir,
-            )
-        except FileNotFoundError as exc:
-            return AgentResult(
-                agent=agent,
-                status="missing",
-                duration_sec=round(time.monotonic() - start, 2),
-                exit_code=None,
-                output="",
-                error=str(exc),
-            )
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"agent-council-{agent}-") as td:
+            tmp_dir = Path(td)
+            try:
+                cmd, stdin_text, out_file = build_agent_invocation(
+                    agent=agent,
+                    prompt=prompt,
+                    cwd=cwd,
+                    timeout=timeout,
+                    effort=effort,
+                    config=config,
+                    tmp_dir=tmp_dir,
+                )
+            except FileNotFoundError as exc:
+                return AgentResult(
+                    agent=agent,
+                    status="missing",
+                    duration_sec=round(time.monotonic() - start, 2),
+                    exit_code=None,
+                    output="",
+                    error=str(exc),
+                )
 
-        if dry_run:
-            preview_cmd = [("<prompt>" if c == prompt else c) for c in cmd]
-            return AgentResult(
-                agent=agent,
-                status="dry_run",
-                duration_sec=0.0,
-                exit_code=0,
-                output=f"Would execute in {cwd}: {' '.join(preview_cmd)}",
-                command=preview_cmd,
-            )
+            if dry_run:
+                return AgentResult(
+                    agent=agent,
+                    status="dry_run",
+                    duration_sec=0.0,
+                    exit_code=0,
+                    output=f"Would execute in {cwd} (prompt via stdin): {' '.join(cmd)}",
+                    command=cmd,
+                )
 
-        env = sanitize_env(next_depth)
-        try:
-            proc = subprocess.run(
+            env = sanitize_env()
+            proc = subprocess.Popen(
                 cmd,
-                input=stdin_text,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=cwd,
                 env=env,
-                capture_output=True,
                 text=True,
-                timeout=timeout,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            return AgentResult(
-                agent=agent,
-                status="timeout",
-                duration_sec=round(time.monotonic() - start, 2),
-                exit_code=None,
-                output="",
-                error=f"Timed out after {timeout}s",
-            )
-        except Exception as exc:
+            pgid = proc.pid
+            with _ACTIVE_PGIDS_LOCK:
+                _ACTIVE_PGIDS.add(pgid)
+
+            try:
+                stdout_raw, stderr_raw = proc.communicate(input=stdin_text, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                terminate_process_group(pgid, proc)
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+                return AgentResult(
+                    agent=agent,
+                    status="timeout",
+                    duration_sec=round(time.monotonic() - start, 2),
+                    exit_code=None,
+                    output="",
+                    error=f"Timed out after {timeout}s (process group terminated)",
+                )
+            except BaseException:
+                terminate_process_group(pgid, proc)
+                raise
+            finally:
+                # Reap any lingering helpers even if the leader already exited
+                if _pgid_alive(pgid):
+                    terminate_process_group(pgid, proc, grace_sec=0.5)
+                with _ACTIVE_PGIDS_LOCK:
+                    _ACTIVE_PGIDS.discard(pgid)
+
+            elapsed = round(time.monotonic() - start, 2)
+            output_text = ""
+            if out_file and out_file.is_file():
+                output_text = out_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not output_text:
+                if agent == "agy":
+                    output_text = parse_agy_stream_output(stdout_raw or "")
+                else:
+                    output_text = (stdout_raw or "").strip()
+
+            stderr_snippet = (stderr_raw or "").strip()
+            if len(stderr_snippet) > 1200:
+                stderr_snippet = stderr_snippet[-1200:]
+
+            if proc.returncode == 0 and output_text:
+                return AgentResult(
+                    agent=agent,
+                    status="ok",
+                    duration_sec=elapsed,
+                    exit_code=0,
+                    output=output_text,
+                )
+
             return AgentResult(
                 agent=agent,
                 status="error",
-                duration_sec=round(time.monotonic() - start, 2),
-                exit_code=None,
-                output="",
-                error=str(exc),
-            )
-
-        elapsed = round(time.monotonic() - start, 2)
-        output_text = ""
-        if out_file and out_file.is_file():
-            output_text = out_file.read_text(encoding="utf-8", errors="replace").strip()
-        if not output_text:
-            output_text = (proc.stdout or "").strip()
-
-        stderr_snippet = (proc.stderr or "").strip()
-        if len(stderr_snippet) > 1200:
-            stderr_snippet = stderr_snippet[-1200:]
-
-        if proc.returncode == 0 and output_text:
-            return AgentResult(
-                agent=agent,
-                status="ok",
                 duration_sec=elapsed,
-                exit_code=0,
+                exit_code=proc.returncode,
                 output=output_text,
+                error=stderr_snippet or f"Exited with code {proc.returncode} and empty output",
             )
-
+    except Exception as exc:
         return AgentResult(
             agent=agent,
             status="error",
-            duration_sec=elapsed,
-            exit_code=proc.returncode,
-            output=output_text,
-            error=stderr_snippet or f"Exited with code {proc.returncode} and empty output",
+            duration_sec=round(time.monotonic() - start, 2),
+            exit_code=None,
+            output="",
+            error=f"Unexpected reviewer error: {exc}",
         )
 
 
@@ -359,7 +672,7 @@ def format_markdown_report(
         "",
     ]
     for res in results:
-        lines.append(f"---")
+        lines.append("---")
         lines.append(f"## Reviewer: `{res.agent}` (`{res.status}` · {res.duration_sec}s)")
         lines.append("")
         if res.output:
@@ -372,19 +685,23 @@ def format_markdown_report(
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        sys.stderr.write(f"agent-council: {exc}\n")
+        return 1
+
     print(f"agent-council v{VERSION} — Environment Doctor\n")
 
     print("1. Council CLIs:")
     available = 0
     for agent in ALL_AGENTS:
-        custom = config.get("agents", {}).get(agent, {}).get("binary")
-        path = custom or shutil.which(agent)
+        path = resolve_binary(agent, config)
         if path:
             available += 1
             print(f"   [OK]   {agent:7s} -> {path}")
         else:
-            print(f"   [MISS] {agent:7s} -> not found in PATH")
+            print(f"   [MISS] {agent:7s} -> not found or not executable")
 
     print("\n2. Skill Installations:")
     skill_paths = [
@@ -410,21 +727,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"   [--]   {rf} (rule not installed)")
 
-    print(f"\n4. Optional Config: {CONFIG_PATH} ({'found' if CONFIG_PATH.is_file() else 'using defaults'})")
+    print(f"\n4. Optional Config: {CONFIG_PATH} ({'valid' if CONFIG_PATH.is_file() else 'using defaults'})")
     print(f"\nSummary: {available}/{len(ALL_AGENTS)} council CLIs ready.")
     return 0 if available >= 2 else 1
 
 
 def cmd_review(args: argparse.Namespace) -> int:
-    depth = int(os.environ.get("AGENT_COUNCIL_DEPTH", "0") or "0")
-    if depth >= 1 and not args.dry_run:
-        sys.stderr.write(
-            "agent-council: recursion guard triggered (AGENT_COUNCIL_DEPTH >= 1). "
-            "Reviewers must not convene nested councils.\n"
-        )
-        return 2
+    if not args.dry_run:
+        try:
+            check_recursion_guard()
+        except PermissionError as exc:
+            sys.stderr.write(f"agent-council: {exc}\n")
+            return 2
 
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        sys.stderr.write(f"agent-council: {exc}\n")
+        return 1
+
+    if args.timeout is not None and args.timeout <= 0:
+        sys.stderr.write("agent-council: --timeout must be a positive integer.\n")
+        return 1
+
     cwd = Path(args.cwd).expanduser().resolve()
     if not cwd.is_dir():
         sys.stderr.write(f"agent-council: workspace directory does not exist: {cwd}\n")
@@ -472,9 +797,21 @@ def cmd_review(args: argparse.Namespace) -> int:
         include_diff=args.diff,
     )
 
-    next_depth = depth + 1
-    results: list[AgentResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(reviewers)) as pool:
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    interrupted = threading.Event()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        interrupted.set()
+        _terminate_all_active_pgids()
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    by_agent: dict[str, AgentResult] = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(reviewers))
+    try:
         future_map = {
             pool.submit(
                 run_single_agent,
@@ -482,18 +819,38 @@ def cmd_review(args: argparse.Namespace) -> int:
                 full_prompt,
                 cwd,
                 timeout,
+                args.effort,
                 config,
-                next_depth,
                 args.dry_run,
             ): agent
             for agent in reviewers
         }
-        # Preserve deterministic reviewer order
-        by_agent: dict[str, AgentResult] = {}
         for fut in concurrent.futures.as_completed(future_map):
-            res = fut.result()
-            by_agent[res.agent] = res
-        results = [by_agent[a] for a in reviewers]
+            agent_name = future_map[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                res = AgentResult(
+                    agent=agent_name,
+                    status="error",
+                    duration_sec=0.0,
+                    exit_code=None,
+                    output="",
+                    error=f"Worker crashed: {exc}",
+                )
+            by_agent[agent_name] = res
+    except KeyboardInterrupt:
+        _terminate_all_active_pgids()
+        pool.shutdown(wait=False, cancel_futures=True)
+        sys.stderr.write("agent-council: interrupted — terminated all active reviewers.\n")
+        return 130
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if not interrupted.is_set():
+            pool.shutdown(wait=True)
+
+    results = [by_agent[a] for a in reviewers]
 
     if args.format == "json":
         payload = {
@@ -543,8 +900,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--prompt", help="Path to a brief markdown file, or '-' to read from stdin")
     p_rev.add_argument("--focus", help="Specific questions or risk areas for reviewers to focus on")
     p_rev.add_argument("--files", nargs="*", help="Relevant file paths (relative to --cwd)")
-    p_rev.add_argument("--diff", action="store_true", help="Attach git status and bounded git diff HEAD")
+    p_rev.add_argument("--diff", action="store_true", help="Attach bounded read-only git status and diff")
     p_rev.add_argument("--reviewers", help="Override reviewers as comma-separated list (e.g. codex,claude)")
+    p_rev.add_argument(
+        "--effort",
+        choices=list(VALID_EFFORTS),
+        default=None,
+        help=f"Reasoning effort override for reviewers (default: {DEFAULT_EFFORT})",
+    )
     p_rev.add_argument("--timeout", type=int, default=None, help=f"Per-reviewer timeout in seconds (default: {DEFAULT_TIMEOUT})")
     p_rev.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format")
     p_rev.add_argument("--out", help="Optional path to also save the raw report")
