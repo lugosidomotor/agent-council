@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="agent-council mark">
+  <rect width="120" height="120" rx="24" fill="#0B0D10" />
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Outer council ring arcs (3 independent perspectives) -->
+    <path d="M 60 22 A 38 38 0 0 1 92.9 41" stroke="#F59E6C" stroke-width="2.5" />
+    <path d="M 92.9 79 A 38 38 0 0 1 27.1 79" stroke="#6EE7B7" stroke-width="2.5" />
+    <path d="M 27.1 41 A 38 38 0 0 1 60 22" stroke="#7DD3FC" stroke-width="2.5" />
+    <!-- Convergence triad lines -->
+    <line x1="60" y1="30" x2="60" y2="54" stroke="#F59E6C" stroke-width="1.6" stroke-opacity="0.75" />
+    <line x1="86" y1="75" x2="65.2" y2="63" stroke="#6EE7B7" stroke-width="1.6" stroke-opacity="0.75" />
+    <line x1="34" y1="75" x2="54.8" y2="63" stroke="#7DD3FC" stroke-width="1.6" stroke-opacity="0.75" />
+  </g>
+  <!-- Three agent nodes -->
+  <circle cx="60" cy="24" r="5" fill="#F59E6C" />
+  <circle cx="91.2" cy="78" r="5" fill="#6EE7B7" />
+  <circle cx="28.8" cy="78" r="5" fill="#7DD3FC" />
+  <!-- Central synthesis node -->
+  <circle cx="60" cy="60" r="6.5" fill="#0B0D10" stroke="#FFFFFF" stroke-width="2.2" />
+  <circle cx="60" cy="60" r="2.2" fill="#62D4E8" />
+</svg>

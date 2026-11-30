@@ -1,0 +1,15 @@
+{
+  "timeout_sec": 180,
+  "agents": {
+    "agy": {
+      "effort": "high"
+    },
+    "codex": {
+      "extra_args": []
+    },
+    "claude": {
+      "effort": "high",
+      "extra_args": []
+    }
+  }
+}
